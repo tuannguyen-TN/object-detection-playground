@@ -1,0 +1,37 @@
+# Python virtual environment
+.venv/
+venv/
+env/
+
+# Python caches
+__pycache__/
+*.py[cod]
+.ipynb_checkpoints/
+
+# Model weights: the scripts download these automatically on first run
+*.pt
+*.pth
+*.onnx
+*.engine
+*.mlpackage/
+
+# Text models YOLOE and FastSAM download for word prompts (some are ~250 MB)
+*clip*.ts
+
+# Ultralytics output folders
+runs/
+
+# Saved pictures and videos from testing
+*.jpg
+*.jpeg
+*.png
+*.mp4
+*.mov
+
+# macOS and editors
+.DS_Store
+.vscode/
+.idea/
+
+# Secrets, in case you ever add any
+.env
