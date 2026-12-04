@@ -35,3 +35,6 @@ runs/
 
 # Secrets, in case you ever add any
 .env
+
+# Robotic arm position data
+*.json
