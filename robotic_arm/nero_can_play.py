@@ -1,7 +1,9 @@
 """nero_can_play.py: save the arm's current pose, run test0, then come back. Over CAN.
 
-    python nero_can_play.py test0.json            # dry run: save the pose, print the plan
-    python nero_can_play.py test0.json --live     # really move (asks you to type "move")
+    # dry run: save the pose, print the plan
+    python nero_can_play.py test0.json
+    # really move (asks you to type "move")
+    python nero_can_play.py test0.json --live
     python nero_can_play.py test0.json --live --no-pause --speed 20
     python nero_can_play.py test0.json --live --return-to saved_pose_20261204-101500.json
 
@@ -512,11 +514,13 @@ def main():
                    help=f"percent of full speed, up to {MAX_SPEED} (default {DEFAULT_SPEED})")
     p.add_argument("--no-pause", action="store_true",
                    help="don't wait for Enter before each move")
-    p.add_argument(
-        "--save", help="where to save the current pose (default saved_pose_<time>.json)")
-    p.add_argument("--return-to", metavar="FILE",
-                   help="end at the pose saved in FILE by an earlier run, instead of where the "
-                        "arm is now")
+    # either save the current pose, or return to a file
+    where = p.add_mutually_exclusive_group()
+    where.add_argument("--save", help="where to save the current pose (default "
+                                      "saved_pose_<time>.json); not used with --return-to")
+    where.add_argument("--return-to", metavar="FILE",
+                       help="end at the pose saved in FILE by an earlier run, instead of where "
+                            "the arm is now; nothing new is saved")
     p.add_argument("--firmware", default="v121", choices=sorted(FIRMWARE),
                    help="the arm's firmware (default v121, which nero_can_test.py reported)")
     p.add_argument("--adapter", type=int, default=0,
@@ -556,18 +560,20 @@ def main():
                   "stopped partway through a move, the arm may finish it when this run enables "
                   f"the motors. This run stops if anything moves more than {SETTLE_LIMIT_DEG:g} deg.")
 
-        save_path = a.save or f"saved_pose_{time.strftime('%Y%m%d-%H%M%S')}.json"
-        save_pose(save_path, current)
-        print(f"Saved the current pose to {save_path}")
-
         if return_pose is None:
+            # No --return-to: save where the arm is now, so this run can come back to it.
+            save_path = a.save or f"saved_pose_{time.strftime('%Y%m%d-%H%M%S')}.json"
+            save_pose(save_path, current)
+            print(f"Saved the current pose to {save_path}")
             home_label = "saved pose"
             home, notes = clamp_into_limits(current)
         else:
+            # --return-to: the destination is already in a file, so nothing new is saved.
             home_label = f"pose from {os.path.basename(a.return_to)}"
             home, notes = clamp_into_limits(return_pose)
             print(
                 f"Going back to the pose in {a.return_to}: {fmt(return_pose)}")
+
         for note in notes:
             print(f"Note: {note}.")
         plan = build_plan(name, rows, current, home, home_label)
