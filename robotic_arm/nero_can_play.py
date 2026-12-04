@@ -1,14 +1,20 @@
-"""nero_test0.py: save the arm's current pose, run test0, then come back. Over CAN.
+"""nero_can_play.py: save the arm's current pose, run test0, then come back. Over CAN.
 
-    python nero_test0.py test0.json            # dry run: save the pose, print the plan
-    python nero_test0.py test0.json --live     # really move (asks you to type "move")
-    python nero_test0.py test0.json --live --no-pause --speed 20
+    python nero_can_play.py test0.json            # dry run: save the pose, print the plan
+    python nero_can_play.py test0.json --live     # really move (asks you to type "move")
+    python nero_can_play.py test0.json --live --no-pause --speed 20
+    python nero_can_play.py test0.json --live --return-to saved_pose_20261204-101500.json
+
+Each run saves the pose the arm is in when it starts, and goes back to it. If a run
+ended somewhere else (say, at row 1), the next run saves that pose instead. To go
+back to a pose from an earlier run, such as the padded rest pose, pass its file
+with --return-to.
 
 The moves, for test0's two rows (zero pose, then the startup pose):
   1. current pose -> row 1 (the upright zero pose)
   2. row 1 -> row 2 (the startup pose)
   3. row 2 -> row 1 (back the way it came)
-  4. row 1 -> the saved pose
+  4. row 1 -> the saved pose (or the --return-to pose)
 The way back retraces the way out, so the arm only travels paths it has already
 travelled. A direct jump from row 2 to the saved pose would take an unchecked path.
 
@@ -68,6 +74,8 @@ MAX_SPEED = 20            # the SOP's speed; LimitedArm refuses anything faster
 ARRIVE_TOL_DEG = 1.0      # "arrived" means every joint is within this of its target
 ENVELOPE_DEG = 3.0        # emergency stop if a joint goes this far outside its path
 SETTLE_LIMIT_DEG = 3.0    # don't start if enabling moved a joint more than this
+NO_START_S = 3.0          # a move that hasn't started by now was probably refused
+NEAR_LIMIT_DEG = 5.0      # joints this close to a limit get named when a move is refused
 ENABLE_TIMEOUT_S = 5.0
 
 FIRMWARE = {"default": "DEFAULT", "v111": "V111",
@@ -79,8 +87,13 @@ ARM_STATUS_NAMES = {
     0x05: "JOINT_COMMUNICATION_ERR", 0x06: "JOINT_BRAKE_NOT_RELEASED",
     0x07: "COLLISION_OCCURRED", 0x09: "JOINT_STATUS_ERR", 0x0A: "OTHER_ERR",
 }
-# NORMAL, or brakes on because the motors are off
-OK_BEFORE_ENABLE = {0x00, 0x06}
+# SINGULARITY_POINT means the arm can't do straight-line (Cartesian) moves from this pose.
+# Joint moves (move_j) don't need that, and test0's row 1 (all joints at 0, upright) is a
+# singular pose: the manual warns about J2-J5 at 0. So for this program it's only a notice.
+SINGULARITY = 0x03
+OK_DURING_JOINT_MOVES = {0x00, SINGULARITY}
+# 0x06: brakes on because the motors are off
+OK_BEFORE_ENABLE = {0x00, SINGULARITY, 0x06}
 
 # Homebrew on Apple Silicon puts libusb in /opt/homebrew/lib, where pyusb doesn't look.
 HOMEBREW_LIBUSB = "/opt/homebrew/lib/libusb-1.0.dylib"
@@ -126,6 +139,16 @@ def limit_problems(joints):
     return out
 
 
+def near_limits(joints):
+    """Joints within NEAR_LIMIT_DEG of the manual's limits, as text."""
+    out = []
+    for i, (v, (lo, hi)) in enumerate(zip(joints, JOINT_LIMITS_DEG)):
+        d = deg(v)
+        if d - lo < NEAR_LIMIT_DEG or hi - d < NEAR_LIMIT_DEG:
+            out.append(f"J{i + 1}={d:.1f} (range {lo} to {hi})")
+    return out
+
+
 def clamp_into_limits(joints):
     """The pose with any out-of-range joint pulled LIMIT_MARGIN_DEG inside. Returns (pose, notes)."""
     pose, notes = list(joints), []
@@ -139,7 +162,7 @@ def clamp_into_limits(joints):
     return pose, notes
 
 
-def load_trajectory(path):
+def read_rows(path):
     """Read a web UI trajectory file like test0.json. Returns (name, list of 7-joint poses in rad).
 
     Each row is ["moveJ", j1..j7 in radians, flag]. The flag is 0 in test0; in the
@@ -169,17 +192,34 @@ def load_trajectory(path):
         if flag != 0:
             raise SystemExit(f"Row {n} has flag {flag} (gripper action?); this program "
                              "doesn't drive a gripper.")
-        problems = limit_problems(joints)
-        if problems:
-            raise SystemExit(
-                f"Row {n} is outside the NERO's joint ranges: " + ", ".join(problems))
         poses.append(joints)
     if not poses:
         raise SystemExit(f"{path} has no rows.")
     return data.get("trajName") or os.path.basename(path), poses
 
 
-def build_plan(name, rows, current, home):
+def load_trajectory(path):
+    """The trajectory to run. Every row must be inside the NERO's joint ranges."""
+    name, poses = read_rows(path)
+    for n, joints in enumerate(poses, 1):
+        problems = limit_problems(joints)
+        if problems:
+            raise SystemExit(f"Row {n} of {path} is outside the NERO's joint ranges: "
+                             + ", ".join(problems))
+    return name, poses
+
+
+def load_saved_pose(path):
+    """A pose saved by an earlier run (one moveJ row). It may sit just past a limit,
+    like a rest pose set down by hand; clamp_into_limits() handles that."""
+    _, poses = read_rows(path)
+    if len(poses) != 1:
+        raise SystemExit(
+            f"{path} has {len(poses)} rows; a saved pose file has exactly one.")
+    return poses[0]
+
+
+def build_plan(name, rows, current, home, home_label="saved pose"):
     """Out through every row, back through them in reverse, then to home. List of (label, start, target)."""
     plan, prev, prev_label = [], current, "current pose"
     for i, pose in enumerate(rows, 1):
@@ -189,7 +229,7 @@ def build_plan(name, rows, current, home):
         plan.append(
             (f"{prev_label} -> {name} row {i} (back the way it came)", prev, rows[i - 1]))
         prev, prev_label = rows[i - 1], f"{name} row {i}"
-    plan.append((f"{prev_label} -> saved pose", prev, home))
+    plan.append((f"{prev_label} -> {home_label}", prev, home))
     return plan
 
 
@@ -203,7 +243,7 @@ def describe_move(start, target):
 def save_pose(path, joints):
     """Save the pose in the same format as test0.json."""
     data = {"createTime": time.strftime("%Y-%m-%d %H:%M:%S"),
-            "remark": "saved by nero_test0.py before moving",
+            "remark": "saved by nero_can_play.py before moving",
             "trajData": [["moveJ", *[round(v, 6) for v in joints], 0]],
             "trajName": os.path.splitext(os.path.basename(path))[0]}
     with open(path, "w") as f:
@@ -342,16 +382,27 @@ def enable(robot):
     return False
 
 
+def refusal_hint(target):
+    close = near_limits(target)
+    if not close:
+        return ""
+    return (" The target has joints near their limits: " + ", ".join(close) + ". The arm's own "
+            "limits (web UI > System Settings > Joint Limit Settings) may be tighter than the "
+            "manual's; if so, put them in JOINT_LIMITS_DEG at the top of this file.")
+
+
 def wait_until_at(robot, start, target, timeout):
     """Wait for every joint to reach target, watching each one stays on its path."""
     lo = [min(s, t) - math.radians(ENVELOPE_DEG)
           for s, t in zip(start, target)]
     hi = [max(s, t) + math.radians(ENVELOPE_DEG)
           for s, t in zip(start, target)]
+    must_move = max(abs(deg(t - s))
+                    for s, t in zip(start, target)) > 2 * ARRIVE_TOL_DEG
     t0 = time.monotonic()
     # motion_status still reads "done" for a moment after a new command
     time.sleep(0.3)
-    worst = None
+    worst, started, noted = None, False, False
     while time.monotonic() - t0 < timeout:
         reading = robot.get_joint_angles()
         if reading is None:
@@ -367,10 +418,21 @@ def wait_until_at(robot, start, target, timeout):
         status = robot.get_arm_status()
         if status is not None:
             code, name = status_name(status)
-            if code != 0:
+            if code == SINGULARITY and not noted:
+                print("  (the arm reports SINGULARITY_POINT: normal near the upright zero pose, "
+                      "and it only affects straight-line moves, so this joint move continues)")
+                noted = True
+            if code not in OK_DURING_JOINT_MOVES:
                 raise SystemExit(f"\nThe arm reported {name} and stopped this move. Nothing more "
-                                 f"was sent. Joints now: {fmt(joints)}. The arm is enabled: "
-                                 "follow your SOP.")
+                                 f"was sent. Joints now: {fmt(joints)}."
+                                 + refusal_hint(target) + " The arm is enabled: follow your SOP.")
+        if not started:
+            started = max(abs(deg(v - s)) for v, s in zip(joints, start)) > 0.5
+            if must_move and not started and time.monotonic() - t0 > NO_START_S:
+                raise SystemExit(f"\nThe arm didn't start this move within {NO_START_S:g} s, so it "
+                                 f"probably refused the target. Nothing more was sent. Joints now: "
+                                 f"{fmt(joints)}." + refusal_hint(target)
+                                 + " The arm is enabled and holding still: follow your SOP.")
         worst = max(abs(deg(v - t)) for v, t in zip(joints, target))
         finished = status is not None and getattr(
             status.msg, "motion_status", None) == 0
@@ -382,15 +444,18 @@ def wait_until_at(robot, start, target, timeout):
                      "sent. The arm is still enabled: follow your SOP.")
 
 
-def run_plan(robot, plan, speed, pause):
+def run_plan(robot, plan, speed, pause, home_label, firmware):
     print("\nEnabling the motors (the brakes release; the arm should hold still)...")
     if not enable(robot):
         raise SystemExit(f"  Couldn't enable within {ENABLE_TIMEOUT_S:g} s. Nothing moved. "
                          "Check the arm's state with your SOP before trying again.")
 
-    print("Switching to CAN control (normal mode)...")
-    robot.set_normal_mode()
-    time.sleep(1.0)
+    if firmware in ("default", "v111"):
+        print("Switching to CAN control (normal mode)...")
+        robot.set_normal_mode()  # firmware 1.11 and older only; 1.12+ has CAN control by default
+        time.sleep(1.0)
+    else:
+        print("Checking the arm is under CAN control...")
     status = wait_for(robot.get_arm_status, 1.0)
     mode = str(getattr(status.msg, "ctrl_mode", "unknown")
                ) if status else "unknown"
@@ -400,16 +465,19 @@ def run_plan(robot, plan, speed, pause):
         raise SystemExit("  The arm is still under web UI (Ethernet) control, so nothing will "
                          "move. Close the web UI everywhere and try again. The arm is enabled "
                          "and holding still: follow your SOP.")
-    if code != 0:
+    if code not in OK_DURING_JOINT_MOVES:
         raise SystemExit(f"  Arm status is {name}, not NORMAL, so nothing will move. "
                          "The arm is enabled: follow your SOP.")
 
     now = list(wait_for(robot.get_joint_angles, 1.0).msg)
-    settle = max(abs(deg(a - b)) for a, b in zip(now, plan[0][1]))
-    if settle > SETTLE_LIMIT_DEG:
-        raise SystemExit(f"  A joint moved {settle:.1f} deg while enabling (limit "
-                         f"{SETTLE_LIMIT_DEG:g}), so nothing more will be sent. "
-                         "The arm is enabled: follow your SOP.")
+    moved = [(i, deg(b), deg(a)) for i, (a, b) in enumerate(zip(now, plan[0][1]))
+             if abs(deg(a - b)) > SETTLE_LIMIT_DEG]
+    if moved:
+        what = ", ".join(f"J{i + 1} {s:.1f}->{n:.1f}" for i, s, n in moved)
+        raise SystemExit(f"  A joint moved while enabling ({what}; limit {SETTLE_LIMIT_DEG:g} deg), "
+                         "so nothing more will be sent. If an earlier run stopped partway "
+                         "through a move, the arm may have just finished that move: run again "
+                         "from the new pose. The arm is enabled: follow your SOP.")
 
     robot.set_speed_percent(speed)
     print(f"Speed set to {speed}%.")
@@ -428,9 +496,9 @@ def run_plan(robot, plan, speed, pause):
         wait_until_at(robot, start, target, timeout_for(start, target, speed))
         print("  arrived")
 
-    print("\nDone: test0 and back. The arm is enabled, holding the saved pose. Finish with "
-          "your SOP (support the arm before disabling). This program never calls disable() "
-          "or reset(), because both drop the arm.")
+    print(f"\nDone: test0 and back. The arm is enabled, holding the {home_label}. Finish "
+          "with your SOP (support the arm before disabling). This program never calls "
+          "disable() or reset(), because both drop the arm.")
 
 
 def main():
@@ -446,6 +514,9 @@ def main():
                    help="don't wait for Enter before each move")
     p.add_argument(
         "--save", help="where to save the current pose (default saved_pose_<time>.json)")
+    p.add_argument("--return-to", metavar="FILE",
+                   help="end at the pose saved in FILE by an earlier run, instead of where the "
+                        "arm is now")
     p.add_argument("--firmware", default="v121", choices=sorted(FIRMWARE),
                    help="the arm's firmware (default v121, which nero_can_test.py reported)")
     p.add_argument("--adapter", type=int, default=0,
@@ -454,8 +525,9 @@ def main():
     if not 0 < a.speed <= MAX_SPEED:
         p.error(f"--speed must be between 1 and {MAX_SPEED}")
 
-    # check the file before touching the arm
+    # check the files before touching the arm
     name, rows = load_trajectory(a.trajectory)
+    return_pose = load_saved_pose(a.return_to) if a.return_to else None
 
     try:
         n_adapters = count_adapters()
@@ -479,15 +551,26 @@ def main():
         if code not in OK_BEFORE_ENABLE:
             raise SystemExit(f"Arm status is {sname}, so nothing was sent. Sort it out with your "
                              "SOP first.")
+        if code != 0x06:
+            print("Note: the motors are already on, left enabled by an earlier run. If that run "
+                  "stopped partway through a move, the arm may finish it when this run enables "
+                  f"the motors. This run stops if anything moves more than {SETTLE_LIMIT_DEG:g} deg.")
 
         save_path = a.save or f"saved_pose_{time.strftime('%Y%m%d-%H%M%S')}.json"
         save_pose(save_path, current)
         print(f"Saved the current pose to {save_path}")
 
-        home, notes = clamp_into_limits(current)
+        if return_pose is None:
+            home_label = "saved pose"
+            home, notes = clamp_into_limits(current)
+        else:
+            home_label = f"pose from {os.path.basename(a.return_to)}"
+            home, notes = clamp_into_limits(return_pose)
+            print(
+                f"Going back to the pose in {a.return_to}: {fmt(return_pose)}")
         for note in notes:
             print(f"Note: {note}.")
-        plan = build_plan(name, rows, current, home)
+        plan = build_plan(name, rows, current, home, home_label)
         print(
             f"\nPlan at {a.speed}% speed, {'no pauses' if a.no_pause else 'pausing before each move'}:")
         for k, (label, start, target) in enumerate(plan, 1):
@@ -505,7 +588,8 @@ def main():
 
         robot.approved = [target for _, _, target in plan]
         try:
-            run_plan(robot, plan, a.speed, pause=not a.no_pause)
+            run_plan(robot, plan, a.speed, pause=not a.no_pause, home_label=home_label,
+                     firmware=a.firmware)
         except KeyboardInterrupt:
             robot.electronic_emergency_stop()
             raise SystemExit("\nCtrl+C during a move: emergency stop sent (the arm lowers "
