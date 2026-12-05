@@ -1,20 +1,21 @@
-"""nero_can_play.py: save the arm's current pose, run test0, then come back. Over CAN.
+"""nero_can_play.py: run test0 over CAN, then come back or stay where it ends.
 
-    # dry run: save the pose, print the plan
-    python nero_can_play.py test0.json
-    # really move (asks you to type "move")
-    python nero_can_play.py test0.json --live
+    python nero_can_play.py test0.json            # dry run: print the plan, send nothing
+    python nero_can_play.py test0.json --live     # really move (asks you to type "move")
     python nero_can_play.py test0.json --live --no-pause --speed 20
     python nero_can_play.py test0.json --live --return-to saved_pose_20261204-101500.json
+    python nero_can_play.py test0.json --live --no-return
 
-Each run saves the pose the arm is in when it starts, and goes back to it. If a run
-ended somewhere else (say, at row 1), the next run saves that pose instead. To go
-back to a pose from an earlier run, such as the padded rest pose, pass its file
-with --return-to.
+Where the run ends (pick one; the default is the first):
+  (default)        come back to the pose the arm was in at the start. That pose is
+                   saved to saved_pose_<time>.json first (or to --save FILE).
+  --return-to FILE come back to the pose in FILE instead, for example the padded rest
+                   pose after an earlier run left the arm at row 1. Nothing is saved.
+  --no-return      stay at the trajectory's last row. Nothing is saved.
 
 The moves, for test0's two rows (zero pose, then the startup pose):
   1. current pose -> row 1 (the upright zero pose)
-  2. row 1 -> row 2 (the startup pose)
+  2. row 1 -> row 2 (the startup pose)          --no-return stops here
   3. row 2 -> row 1 (back the way it came)
   4. row 1 -> the saved pose (or the --return-to pose)
 The way back retraces the way out, so the arm only travels paths it has already
@@ -32,7 +33,7 @@ Safety, built into the code:
     going, plus ENVELOPE_DEG. If one leaves that range, or you press Ctrl+C during a
     move, it calls electronic_emergency_stop(), the SDK's stop that lowers the arm
     slowly. If the arm reports a problem (collision, limit), nothing more is sent.
-  * At the end the arm stays enabled, holding the saved pose. Finish with your SOP.
+  * At the end the arm stays enabled, holding its last pose. Finish with your SOP.
 
 Before running (your SOP, "Move from rest to the startup position"):
   * Teammates know. Someone is at the hardware emergency stop, ready to support the arm.
@@ -221,12 +222,15 @@ def load_saved_pose(path):
     return poses[0]
 
 
-def build_plan(name, rows, current, home, home_label="saved pose"):
-    """Out through every row, back through them in reverse, then to home. List of (label, start, target)."""
+def build_plan(name, rows, current, home=None, home_label="saved pose"):
+    """Out through every row; then, if there's a home, back through them in reverse and
+    on to home. With home=None the plan ends at the last row. List of (label, start, target)."""
     plan, prev, prev_label = [], current, "current pose"
     for i, pose in enumerate(rows, 1):
         plan.append((f"{prev_label} -> {name} row {i}", prev, pose))
         prev, prev_label = pose, f"{name} row {i}"
+    if home is None:
+        return plan  # --no-return: stay at the last row
     for i in range(len(rows) - 1, 0, -1):  # retrace the way out
         plan.append(
             (f"{prev_label} -> {name} row {i} (back the way it came)", prev, rows[i - 1]))
@@ -446,7 +450,7 @@ def wait_until_at(robot, start, target, timeout):
                      "sent. The arm is still enabled: follow your SOP.")
 
 
-def run_plan(robot, plan, speed, pause, home_label, firmware):
+def run_plan(robot, plan, speed, pause, end_label, firmware):
     print("\nEnabling the motors (the brakes release; the arm should hold still)...")
     if not enable(robot):
         raise SystemExit(f"  Couldn't enable within {ENABLE_TIMEOUT_S:g} s. Nothing moved. "
@@ -498,14 +502,14 @@ def run_plan(robot, plan, speed, pause, home_label, firmware):
         wait_until_at(robot, start, target, timeout_for(start, target, speed))
         print("  arrived")
 
-    print(f"\nDone: test0 and back. The arm is enabled, holding the {home_label}. Finish "
-          "with your SOP (support the arm before disabling). This program never calls "
-          "disable() or reset(), because both drop the arm.")
+    print(f"\nDone. The arm is enabled, holding {end_label}. Finish with your SOP "
+          "(support the arm before disabling). This program never calls disable() or "
+          "reset(), because both drop the arm.")
 
 
 def main():
     p = argparse.ArgumentParser(
-        description="Save the current pose, run test0, come back.")
+        description="Run test0, then come back or stay where it ends.")
     p.add_argument("trajectory", nargs="?", default="test0.json",
                    help="web UI trajectory file with moveJ rows (default test0.json)")
     p.add_argument("--live", action="store_true",
@@ -514,13 +518,17 @@ def main():
                    help=f"percent of full speed, up to {MAX_SPEED} (default {DEFAULT_SPEED})")
     p.add_argument("--no-pause", action="store_true",
                    help="don't wait for Enter before each move")
-    # either save the current pose, or return to a file
+    # where the run ends; pick at most one
     where = p.add_mutually_exclusive_group()
-    where.add_argument("--save", help="where to save the current pose (default "
-                                      "saved_pose_<time>.json); not used with --return-to")
+    where.add_argument("--save", metavar="FILE",
+                       help="come back to the starting pose, saved to FILE (default "
+                            "saved_pose_<time>.json)")
     where.add_argument("--return-to", metavar="FILE",
-                       help="end at the pose saved in FILE by an earlier run, instead of where "
-                            "the arm is now; nothing new is saved")
+                       help="come back to the pose saved in FILE by an earlier run, instead of "
+                            "the starting pose; nothing new is saved")
+    where.add_argument("--no-return", action="store_true",
+                       help="stay at the trajectory's last row instead of coming back; "
+                            "nothing is saved")
     p.add_argument("--firmware", default="v121", choices=sorted(FIRMWARE),
                    help="the arm's firmware (default v121, which nero_can_test.py reported)")
     p.add_argument("--adapter", type=int, default=0,
@@ -560,20 +568,27 @@ def main():
                   "stopped partway through a move, the arm may finish it when this run enables "
                   f"the motors. This run stops if anything moves more than {SETTLE_LIMIT_DEG:g} deg.")
 
-        if return_pose is None:
-            # No --return-to: save where the arm is now, so this run can come back to it.
+        if a.no_return:
+            # --no-return: the run ends at the last row, so there's nothing to come back to.
+            home, home_label, notes = None, None, []
+            end_label = f"{name} row {len(rows)}"
+            print(
+                f"No return: the arm will stay at {end_label}: {fmt(rows[-1])}")
+        elif return_pose is None:
+            # Default: save where the arm is now, so this run can come back to it.
             save_path = a.save or f"saved_pose_{time.strftime('%Y%m%d-%H%M%S')}.json"
             save_pose(save_path, current)
             print(f"Saved the current pose to {save_path}")
             home_label = "saved pose"
+            end_label = "the saved pose"
             home, notes = clamp_into_limits(current)
         else:
             # --return-to: the destination is already in a file, so nothing new is saved.
             home_label = f"pose from {os.path.basename(a.return_to)}"
+            end_label = f"the {home_label}"
             home, notes = clamp_into_limits(return_pose)
             print(
                 f"Going back to the pose in {a.return_to}: {fmt(return_pose)}")
-
         for note in notes:
             print(f"Note: {note}.")
         plan = build_plan(name, rows, current, home, home_label)
@@ -594,7 +609,7 @@ def main():
 
         robot.approved = [target for _, _, target in plan]
         try:
-            run_plan(robot, plan, a.speed, pause=not a.no_pause, home_label=home_label,
+            run_plan(robot, plan, a.speed, pause=not a.no_pause, end_label=end_label,
                      firmware=a.firmware)
         except KeyboardInterrupt:
             robot.electronic_emergency_stop()
